@@ -302,25 +302,40 @@ def _espn_event(ev, comp):
     return row
 
 
-def fetch_espn(slug, comp, start, end):
-    out, d = [], start
-    while d <= end:
-        e = min(end, d + timedelta(days=config.ESPN_CHUNK_DAYS - 1))
-        try:
-            js = _get(f"{config.ESPN_BASE}/{slug}/scoreboard",
-                      params={"dates": f"{d:%Y%m%d}-{e:%Y%m%d}", "limit": 1000})
-        except SourceError as err:
-            print(f"  ESPN {slug}: {err}")
-            return out, False
-        for ev in js.get("events", []):
+def fetch_espn(slug, comp, start, end, chunk=None):
+    """Returns (rows, ok, chunk_days_that_worked). ESPN sometimes refuses long date
+    ranges (error 400), so this falls back to shorter ranges, then single days."""
+    sizes = [x for x in (chunk, config.ESPN_CHUNK_DAYS, 7, 1) if x]
+    sizes = sorted(set(sizes), key=sizes.index)
+    for size in sizes:
+        if size == 1:
+            start = max(start, end - timedelta(days=config.ESPN_SINGLE_DAY_BACKFILL))
+        out, d, failed = [], start, False
+        while d <= end:
+            e = min(end, d + timedelta(days=size - 1))
+            params = {"dates": f"{d:%Y%m%d}" if size == 1 else f"{d:%Y%m%d}-{e:%Y%m%d}"}
+            if size > 1:
+                params["limit"] = 1000
             try:
-                row = _espn_event(ev, comp)
-            except Exception:
-                row = None
-            if row:
-                out.append(row)
-        d = e + timedelta(days=1)
-    return out, True
+                js = _get(f"{config.ESPN_BASE}/{slug}/scoreboard", params=params)
+            except SourceError as err:
+                if "400" in str(err) and not out:
+                    failed = True       # try a shorter range
+                    break
+                print(f"  ESPN {slug}: {err}")
+                return out, bool(out), size
+            for ev in js.get("events", []):
+                try:
+                    row = _espn_event(ev, comp)
+                except Exception:
+                    row = None
+                if row:
+                    out.append(row)
+            d = e + timedelta(days=1)
+        if not failed:
+            return out, True, size
+    print(f"  ESPN {slug}: not available, skipped for a week")
+    return [], False, None
 
 
 # ================================================================= football-data.org
@@ -421,11 +436,21 @@ def fetch_all(now, comps=None, refresh=True):
         if c.get("ukx"):
             rows += fetch_uk_extra(c["ukx"], code, now, refresh); calls += 1
         if c.get("espn"):
-            last = state.get("espn_" + code)
-            start = (datetime.fromisoformat(last) - timedelta(days=3)) if last else \
-                now - timedelta(days=config.ESPN_PAST_DAYS)
-            got, ok = fetch_espn(c["espn"], code, start, now + timedelta(days=config.DAYS_AHEAD))
-            calls += 1
+            bad = state.get("espn_bad_" + code)
+            if bad and datetime.fromisoformat(bad) > now - timedelta(days=7):
+                got, ok = [], False
+            else:
+                last = state.get("espn_" + code)
+                start = (datetime.fromisoformat(last) - timedelta(days=3)) if last else \
+                    now - timedelta(days=config.ESPN_PAST_DAYS)
+                got, ok, size = fetch_espn(c["espn"], code, start, now + timedelta(days=config.DAYS_AHEAD),
+                                           state.get("espn_chunk_" + code))
+                calls += 1
+                if size:
+                    state["espn_chunk_" + code] = size
+                    state.pop("espn_bad_" + code, None)
+                else:
+                    state["espn_bad_" + code] = now.isoformat()
             cache = espn_cache.get(code, {})
             for r in got:
                 cache[r["espn_id"]] = {**r, "date": _iso(r["date"])}

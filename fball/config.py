@@ -110,7 +110,8 @@ COMPS = {
 # ----------------------------------------------------------------- data
 UK_PAST_SEASONS = 3        # past seasons of football-data.co.uk files (for H2H and training)
 ESPN_PAST_DAYS = 400       # first run: how far back to read ESPN (later runs only fetch recent days)
-ESPN_CHUNK_DAYS = 30       # days per ESPN request
+ESPN_CHUNK_DAYS = 30       # days per ESPN request (falls back to 7, then 1 if ESPN refuses)
+ESPN_SINGLE_DAY_BACKFILL = 60  # if only single days work, how far back to go on the first run
 DAYS_AHEAD = 7
 PAST_DAYS = 7
 
