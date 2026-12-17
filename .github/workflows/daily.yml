@@ -1,1 +1,93 @@
-
+name: football-predictions
+on:
+  schedule:
+    # Starts about 53 minutes before each UK time 00:00, 04:00, 08:00, 12:00, 16:00, 20:00.
+    # GitHub only uses UTC, so there is one line for winter (GMT) and one for summer (BST);
+    # the "Check UK time" step lets only the right one run.
+    - cron: "7 3,7,11,15,19,23 * * *"
+    - cron: "7 2,6,10,14,18,22 * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: football
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    outputs:
+      go: ${{ steps.gate.outputs.go }}
+    steps:
+      - name: Check UK time
+        id: gate
+        run: |
+          OFF=$(TZ=Europe/London date +%z)
+          SCHED="${{ github.event.schedule }}"
+          if [ "${{ github.event_name }}" != "schedule" ]; then GO=true
+          elif [ "$SCHED" = "7 3,7,11,15,19,23 * * *" ] && [ "$OFF" = "+0000" ]; then GO=true
+          elif [ "$SCHED" = "7 2,6,10,14,18,22 * * *" ] && [ "$OFF" = "+0100" ]; then GO=true
+          else GO=false; echo "Not this season's schedule - skipping"; fi
+          echo "go=$GO" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.go == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.go == 'true'
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+        if: steps.gate.outputs.go == 'true'
+      - name: Restore downloaded data from the last run
+        if: steps.gate.outputs.go == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: fball-data-${{ github.run_id }}
+          restore-keys: fball-data-
+      - name: Restore prediction history
+        if: steps.gate.outputs.go == 'true'
+        run: |
+          mkdir -p data
+          if [ -f history/predictions_history.json ]; then cp history/predictions_history.json data/; fi
+      - name: Run the model
+        if: steps.gate.outputs.go == 'true'
+        run: python run.py
+        env:
+          FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
+          REQUEST_PAUSE: "0.4"
+      - name: Save downloaded data for next time
+        if: always() && steps.gate.outputs.go == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: fball-data-${{ github.run_id }}
+      - name: Save prediction history
+        if: steps.gate.outputs.go == 'true'
+        continue-on-error: true
+        run: |
+          mkdir -p history
+          cp data/predictions_history.json history/ || true
+          git config user.name "prediction-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add history
+          git commit -m "History $(date -u +%F)" || echo "nothing new"
+          git pull --rebase origin main || true
+          git push || echo "could not save history this time"
+      - uses: actions/configure-pages@v5
+        if: steps.gate.outputs.go == 'true'
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.gate.outputs.go == 'true'
+        with:
+          path: docs
+  deploy:
+    needs: build
+    if: needs.build.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
